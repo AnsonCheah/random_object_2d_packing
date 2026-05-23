@@ -3,7 +3,13 @@ from __future__ import annotations
 
 import numpy as np
 
-from placement.scoring.ler import Rectangle, largest_empty_rectangle
+from placement.scoring.ler import (
+    Rectangle,
+    largest_empty_rectangle,
+    rect_score,
+    rect_to_world_bounds,
+    score_placement,
+)
 
 
 def test_empty_mask():
@@ -54,3 +60,52 @@ def test_score_invariants():
     assert rect.area == 500
     assert rect.longest_dim == 25
     assert rect.shortest_dim == 20
+    assert rect.aspect == 25 / 20
+
+
+def test_rect_to_world_bounds_full_tray():
+    # Full-coverage rectangle maps to the tray's full inner extent.
+    rect = Rectangle(row=0, col=0, height=380, width=295)
+    x0, x1, y0, y1 = rect_to_world_bounds(rect, resolution=2.0, tray_x=760.0, tray_y=590.0)
+    assert (x0, x1, y0, y1) == (-380.0, 380.0, -295.0, 295.0)
+
+
+def test_rect_to_world_bounds_subrect():
+    rect = Rectangle(row=10, col=20, height=5, width=7)
+    x0, x1, y0, y1 = rect_to_world_bounds(rect, resolution=2.0, tray_x=760.0, tray_y=590.0)
+    assert (x0, x1) == (-380.0 + 20.0, -380.0 + 30.0)
+    assert (y0, y1) == (-295.0 + 40.0, -295.0 + 54.0)
+
+
+def test_reserve_min_prefers_square_over_equal_area_strip():
+    # Same area, different aspect. The reserve_min metric must rank the balanced
+    # rectangle higher because its shorter side fits a wider range of next parts.
+    square = Rectangle(0, 0, 80, 80)  # area 6400, short 80
+    strip = Rectangle(0, 0, 20, 320)  # area 6400, short 20
+    L = 1000  # large cap so saturation does not interfere
+    assert rect_score(square, "reserve_min", L) > rect_score(strip, "reserve_min", L)
+
+
+def test_longest_area_metric_has_thin_strip_bias():
+    # Characterisation of the original v1 metric: it ranks the thin strip ABOVE the
+    # square at equal area -- the bias this work replaces.
+    square = Rectangle(0, 0, 80, 80)
+    strip = Rectangle(0, 0, 20, 320)
+    L = 1000
+    assert rect_score(strip, "longest_area", L) > rect_score(square, "longest_area", L)
+
+
+def test_reserve_min_rewards_more_area_at_equal_short_side():
+    small = Rectangle(0, 0, 40, 100)  # short 40
+    big = Rectangle(0, 0, 40, 200)  # short 40, double area
+    L = 1000
+    assert rect_score(big, "reserve_min", L) > rect_score(small, "reserve_min", L)
+
+
+def test_score_placement_returns_rect_and_compactness():
+    H = np.full((20, 20), 50.0, dtype=np.float32)  # all occupied
+    H[2:12, 3:9] = 0.0  # one 10x6 free block at the floor
+    scored = score_placement(H, floor_z=0.0, tolerance_mm=2.0, metric="reserve_min")
+    assert scored.rect.area == 60
+    assert scored.total_free_cells == 60
+    assert scored.compactness == 1.0  # the free space is exactly one rectangle

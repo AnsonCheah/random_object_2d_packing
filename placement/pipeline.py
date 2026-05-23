@@ -8,9 +8,10 @@ from enum import Enum
 
 import numpy as np
 import trimesh
+from scipy.ndimage import maximum_filter
 
 from placement.backends.base import select_backend
-from placement.geometry.tray import TRAY_X, TRAY_Y, TRAY_Z
+from placement.geometry.tray import TRAY_X, TRAY_Y
 from placement.heightmap.ops import (
     compute_tightest_z_per_orientation,
     rotate_heightmap,
@@ -21,7 +22,7 @@ from placement.heightmap.render import (
     object_bottom_heightmap,
     tray_heightmap,
 )
-from placement.scoring.ler import score_placement
+from placement.scoring.ler import DEFAULT_METRIC, Rectangle, score_placement
 
 
 class PlacementMode(Enum):
@@ -41,6 +42,9 @@ class Candidate:
     score: float = 0.0
     base_idx: int = 0
     base_R: np.ndarray = field(default_factory=lambda: np.eye(3))
+    rect: Rectangle | None = None  # largest empty rectangle remaining after this placement
+    total_free_cells: int = 0
+    compactness: float = 0.0  # rect.area / total_free_cells
 
     def gripper_world_pose(self) -> np.ndarray:
         """Return T_gripper_in_world (4x4) for this candidate."""
@@ -195,16 +199,110 @@ class PipelineConfig:
     yaw_steps: int = 36
     mode_c_tilt_steps: int = 3
     mode_c_tilt_range_deg: float = 15.0
-    pre_filter_n: int = 50
+    pre_filter_n: int = 256
     top_k: int = 10
     prefer_gpu: bool = True
-    longest_expected_part_cells: int = 80
+    # Single-layer constraint: a placement is feasible only if the gripper+part body
+    # can descend until the part rests on the tray floor (tightest rest height ~0).
+    # Z is the rest height of the whole body, so this also guarantees a collision-free
+    # vertical approach past already-placed parts. Raise it to permit stacking.
+    max_rest_z_mm: float = 10.0
+    # Minimum clearance (mm) the placed body must keep from already-placed parts.
+    # Enforced by dilating the obstacle heightmap before the feasibility erosion, so
+    # candidates are never generated flush against (or overhanging) existing parts.
+    clearance_mm: float = 15.0
+    # Longest single-axis part dimension expected, in heightmap cells (~2 mm/cell).
+    # Used to saturate the reservation score: once a free rectangle's relevant side
+    # reaches this, any part fits along it, so further headroom is not rewarded.
+    # The procedural pool tops out at ~318 mm (capsule) ~= 160 cells.
+    longest_expected_part_cells: int = 160
     stride: int = 1
+    score_metric: str = DEFAULT_METRIC
+    # Pre-filter diversity: spread scored candidates across the tray + orientations
+    # instead of taking the globally lowest-Z cells (which tie and cluster in a corner).
+    diversify_prefilter: bool = True
+    prefilter_yaw_buckets: int = 3
+    # Final non-maximum suppression so the returned top-K are distinct poses, not
+    # near-duplicates shifted by one cell.
+    apply_nms: bool = True
+    nms_xy_sep_mm: float = 45.0
+    nms_yaw_sep_deg: float = 25.0
 
 
 class PlacementPipeline:
     def __init__(self, config: PipelineConfig | None = None):
         self.config = config or PipelineConfig()
+        # Populated each compute_candidates() call for offline diagnosis.
+        self.last_diagnostics: dict = {}
+
+    @staticmethod
+    def _diverse_prefilter(
+        indices: np.ndarray,
+        z_values: np.ndarray,
+        yaw_per_orient: np.ndarray,
+        target: int,
+        yaw_buckets: int,
+        out_shape: tuple[int, int],
+    ) -> np.ndarray:
+        """Select ~`target` feasible cells spread over the tray and orientations.
+
+        Returns row indices into `indices`. For each (spatial bucket, yaw bucket) we
+        keep the single lowest-Z cell, so the scored set covers the whole tray and a
+        range of orientations rather than collapsing onto one corner of one yaw.
+        """
+        out_h, out_w = out_shape
+        yb_n = max(1, yaw_buckets)
+        spatial_target = max(1, target // yb_n)
+        ar = out_w / max(1, out_h)
+        nbx = max(1, int(round(np.sqrt(spatial_target / max(ar, 1e-6)))))
+        nby = max(1, int(np.ceil(spatial_target / nbx)))
+
+        xo = indices[:, 1]
+        yo = indices[:, 2]
+        bx = np.minimum((xo * nbx) // max(out_h, 1), nbx - 1)
+        by = np.minimum((yo * nby) // max(out_w, 1), nby - 1)
+        yaw = yaw_per_orient[indices[:, 0]] % np.pi  # footprint is 180-deg symmetric
+        yb = np.minimum((yaw * yb_n / np.pi).astype(int), yb_n - 1)
+        bucket = (bx.astype(np.int64) * nby + by) * yb_n + yb
+
+        order = np.lexsort((z_values, bucket))  # group by bucket, lowest Z first
+        b_sorted = bucket[order]
+        first = np.ones(len(b_sorted), dtype=bool)
+        first[1:] = b_sorted[1:] != b_sorted[:-1]
+        sel = order[first]
+        if len(sel) > target:
+            sel = sel[np.argsort(z_values[sel])[:target]]
+        return sel
+
+    @staticmethod
+    def _sort_key(c: Candidate) -> tuple[float, float, float]:
+        """Rank by reservation score, then least fragmentation, then tightest height.
+
+        Many placements tie on score (e.g. sliding a part along the same wall leaves the
+        same largest rectangle), so the secondary keys make the choice favour compact,
+        low placements rather than an arbitrary tied cell.
+        """
+        return (-c.score, -c.compactness, c.z_mm)
+
+    @staticmethod
+    def _nms(
+        candidates: list[Candidate], k: int, xy_sep_mm: float, yaw_sep_deg: float
+    ) -> list[Candidate]:
+        """Greedy NMS: keep high-score poses, drop near-duplicates (close in XY *and* yaw)."""
+        kept: list[Candidate] = []
+        for c in sorted(candidates, key=PlacementPipeline._sort_key):
+            if len(kept) >= k:
+                break
+            duplicate = False
+            for s in kept:
+                dxy = float(np.hypot(c.x_mm - s.x_mm, c.y_mm - s.y_mm))
+                dyaw = abs((np.rad2deg(c.yaw_rad - s.yaw_rad) + 90.0) % 180.0 - 90.0)
+                if dxy < xy_sep_mm and dyaw < yaw_sep_deg:
+                    duplicate = True
+                    break
+            if not duplicate:
+                kept.append(c)
+        return kept
 
     def compute_candidates(
         self,
@@ -267,28 +365,47 @@ class PlacementPipeline:
         timings["yaw_rotations"] = time.perf_counter() - t0
 
         t0 = time.perf_counter()
+        # Dilate obstacles horizontally so the body must keep `clearance_mm` from any
+        # placed part. The real heightmap is still used for scoring (below).
+        clearance_cells = int(round(cfg.clearance_mm / HEIGHTMAP_RES_MM))
+        H_obstacle = (
+            maximum_filter(H_tray, size=2 * clearance_cells + 1, mode="nearest")
+            if clearance_cells > 0
+            else H_tray
+        )
         backend = select_backend(mode.value, prefer_gpu=cfg.prefer_gpu)
         Z = compute_tightest_z_per_orientation(
-            H_tray, H_combined_stack, V_combined_stack, backend, stride=cfg.stride
+            H_obstacle, H_combined_stack, V_combined_stack, backend, stride=cfg.stride
         )
         timings[f"min_plus_erosion_{backend.name}"] = time.perf_counter() - t0
 
         t0 = time.perf_counter()
-        feasible_mask = np.isfinite(Z) & (Z <= TRAY_Z * 4.0)  # allow stacking up to 4x wall height
+        feasible_mask = np.isfinite(Z) & (Z <= cfg.max_rest_z_mm)  # floor-resting only: no stacking
         indices = np.argwhere(feasible_mask)
-        z_values = Z[feasible_mask]
+        z_values = Z[feasible_mask].astype(np.float64)
         if len(indices) == 0:
+            self.last_diagnostics = {"n_feasible": 0}
             return [], timings
 
-        order = np.argsort(z_values)
-        top_n = order[: cfg.pre_filter_n]
-        top_n_indices = indices[top_n]
-        top_n_z = z_values[top_n]
+        yaw_per_orient = np.array([m[1] for m in orient_meta], dtype=np.float64)
+        z_min = float(z_values.min())
+        z_tie_frac = float(np.mean(z_values <= z_min + 1.0))  # within 1 mm of the tightest
+        out_shape = (Z.shape[1], Z.shape[2])
+
+        if cfg.diversify_prefilter:
+            sel = self._diverse_prefilter(
+                indices, z_values, yaw_per_orient, cfg.pre_filter_n,
+                cfg.prefilter_yaw_buckets, out_shape,
+            )
+        else:
+            sel = np.argsort(z_values, kind="stable")[: cfg.pre_filter_n]
+        sel_indices = indices[sel]
+        sel_z = z_values[sel]
         timings["pre_filter"] = time.perf_counter() - t0
 
         t0 = time.perf_counter()
         candidates: list[Candidate] = []
-        for (k, x_idx, y_idx), Z_place in zip(top_n_indices, top_n_z, strict=False):
+        for (k, x_idx, y_idx), Z_place in zip(sel_indices, sel_z, strict=False):
             base_idx, yaw = orient_meta[k]
             base_R = base_data[base_idx].base_R
             base_min = base_data[base_idx].combined_bottom_min
@@ -306,8 +423,11 @@ class PlacementPipeline:
             H_after[x_real : x_real + h_o, y_real : y_real + w_o] = np.where(
                 part_valid, np.maximum(target, Z_place + part_top_rel), target
             )
-            score, _rect = score_placement(
-                H_after, longest_expected_part_cells=cfg.longest_expected_part_cells
+            scored = score_placement(
+                H_after,
+                longest_expected_part_cells=cfg.longest_expected_part_cells,
+                metric=cfg.score_metric,
+                clearance_cells=clearance_cells,
             )
 
             x_mm, y_mm = _world_xy_for_cell(x_real, y_real, h_o, w_o, HEIGHTMAP_RES_MM)
@@ -319,12 +439,37 @@ class PlacementPipeline:
                 yaw_rad=float(yaw),
                 pitch_rad=base_data[base_idx].pitch_rad,
                 roll_rad=base_data[base_idx].roll_rad,
-                score=float(score),
+                score=float(scored.score),
                 base_idx=base_idx,
                 base_R=base_R,
+                rect=scored.rect,
+                total_free_cells=scored.total_free_cells,
+                compactness=scored.compactness,
             )
             candidates.append(cand)
         timings["scoring"] = time.perf_counter() - t0
 
-        candidates.sort(key=lambda c: -c.score)
-        return candidates[: cfg.top_k], timings
+        candidates.sort(key=self._sort_key)
+        if cfg.apply_nms:
+            returned = self._nms(
+                candidates, cfg.top_k, cfg.nms_xy_sep_mm, cfg.nms_yaw_sep_deg
+            )
+        else:
+            returned = candidates[: cfg.top_k]
+
+        self.last_diagnostics = {
+            "n_feasible": int(len(indices)),
+            "z_min_mm": z_min,
+            "z_tie_frac": z_tie_frac,
+            "n_scored": len(candidates),
+            "scored_x_mm": np.array([c.x_mm for c in candidates]),
+            "scored_y_mm": np.array([c.y_mm for c in candidates]),
+            "scored_yaw_deg": np.array([float(np.rad2deg(c.yaw_rad)) for c in candidates]),
+            "scored_score": np.array([c.score for c in candidates]),
+            "scored_area": np.array([c.rect.area if c.rect else 0 for c in candidates]),
+            "scored_short": np.array([c.rect.shortest_dim if c.rect else 0 for c in candidates]),
+            "scored_long": np.array([c.rect.longest_dim if c.rect else 0 for c in candidates]),
+            "metric": cfg.score_metric,
+            "n_returned": len(returned),
+        }
+        return returned, timings

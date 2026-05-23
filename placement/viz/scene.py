@@ -4,15 +4,21 @@ from __future__ import annotations
 import numpy as np
 import open3d as o3d
 import trimesh
+from shapely.geometry import Polygon
+from shapely.ops import unary_union
 
 from placement.geometry.gripper import make_gripper_mesh
 from placement.geometry.tray import TRAY_X, TRAY_Y, TRAY_Z
+from placement.heightmap.render import HEIGHTMAP_RES_MM
+from placement.scoring.ler import Rectangle, rect_to_world_bounds
 
 _TRAY_COLOR = (0.65, 0.65, 0.68)
-_GRIPPER_COLOR = (0.45, 0.50, 0.60)
 _INITIAL_PART_COLOR = (0.95, 0.55, 0.20)
 _TOP1_PART_COLOR = (0.20, 0.85, 0.35)
+_FOOTPRINT_COLOR = (0.05, 0.35, 0.12)  # part's floor-projected footprint (coplanar with LER)
+_AABB_COLOR = (0.95, 0.75, 0.10)  # axis-aligned bounding box of the grasped part
 _TOP1_GRIPPER_COLOR = (0.30, 0.55, 0.85)
+_LER_COLOR = (0.90, 0.20, 0.25)  # largest empty rectangle slab + outline
 _ACCUMULATED_COLORS = [
     (0.85, 0.60, 0.30),
     (0.55, 0.75, 0.35),
@@ -33,32 +39,6 @@ def _to_o3d(mesh: trimesh.Trimesh, color: tuple[float, float, float]) -> o3d.geo
     return o
 
 
-def _viridis(t: float) -> tuple[float, float, float]:
-    t = max(0.0, min(1.0, float(t)))
-    # Simple approximation of viridis without matplotlib
-    stops = np.array(
-        [
-            [0.267004, 0.004874, 0.329415],
-            [0.282623, 0.140926, 0.457517],
-            [0.253935, 0.265254, 0.529983],
-            [0.206756, 0.371758, 0.553117],
-            [0.163625, 0.471133, 0.558148],
-            [0.127568, 0.566949, 0.550556],
-            [0.134692, 0.658636, 0.517649],
-            [0.266941, 0.748751, 0.440573],
-            [0.477504, 0.821444, 0.318195],
-            [0.741388, 0.873449, 0.149561],
-            [0.993248, 0.906157, 0.143936],
-        ]
-    )
-    idx = t * (len(stops) - 1)
-    lo = int(np.floor(idx))
-    hi = min(lo + 1, len(stops) - 1)
-    frac = idx - lo
-    c = stops[lo] * (1 - frac) + stops[hi] * frac
-    return tuple(c.tolist())
-
-
 def _gripper_part_at(
     combined_mesh: trimesh.Trimesh, pose: np.ndarray
 ) -> trimesh.Trimesh:
@@ -67,30 +47,92 @@ def _gripper_part_at(
     return out
 
 
-def _bbox_lineset(mesh: trimesh.Trimesh, color: tuple[float, float, float]) -> o3d.geometry.LineSet:
-    bounds = mesh.bounds
-    corners = np.array(
+def footprint_polygon(mesh: trimesh.Trimesh):
+    """Shapely polygon of the mesh's top-down (XY) footprint (union of projected faces)."""
+    tris = mesh.triangles[:, :, :2]
+    polys = [Polygon(t) for t in tris]
+    polys = [p for p in polys if p.is_valid and p.area > 1e-6]
+    if not polys:
+        return None
+    return unary_union(polys)
+
+
+def _footprint_outline(
+    mesh: trimesh.Trimesh, color: tuple[float, float, float], z: float = 0.8
+) -> list:
+    """Outline of the mesh's top-down (XY) footprint, drawn on the floor.
+
+    Drawing the part's true footprint coplanar with the reserved rectangle lets the
+    viewer compare them on the floor plane, free of the perspective parallax that makes
+    a tall part appear to overlap a flat floor rectangle behind it.
+    """
+    poly = footprint_polygon(mesh)
+    if poly is None or poly.is_empty:
+        return []
+    geoms = list(poly.geoms) if poly.geom_type == "MultiPolygon" else [poly]
+    pts: list[list[float]] = []
+    segs: list[list[int]] = []
+    for g in geoms:
+        for ring in [g.exterior, *g.interiors]:
+            coords = np.asarray(ring.coords)
+            base = len(pts)
+            pts.extend([float(cx), float(cy), z] for cx, cy in coords)
+            segs.extend([base + i, base + i + 1] for i in range(len(coords) - 1))
+    if not segs:
+        return []
+    ls = o3d.geometry.LineSet(
+        o3d.utility.Vector3dVector(np.array(pts)), o3d.utility.Vector2iVector(np.array(segs))
+    )
+    ls.colors = o3d.utility.Vector3dVector([list(color)] * len(segs))
+    return [ls]
+
+
+def _aabb_wireframe(
+    mesh: trimesh.Trimesh, color: tuple[float, float, float]
+) -> o3d.geometry.LineSet:
+    """Axis-aligned bounding box of the mesh as a 12-edge wireframe."""
+    lo, hi = mesh.bounds
+    c = np.array(
         [
-            [bounds[0, 0], bounds[0, 1], bounds[0, 2]],
-            [bounds[1, 0], bounds[0, 1], bounds[0, 2]],
-            [bounds[1, 0], bounds[1, 1], bounds[0, 2]],
-            [bounds[0, 0], bounds[1, 1], bounds[0, 2]],
-            [bounds[0, 0], bounds[0, 1], bounds[1, 2]],
-            [bounds[1, 0], bounds[0, 1], bounds[1, 2]],
-            [bounds[1, 0], bounds[1, 1], bounds[1, 2]],
-            [bounds[0, 0], bounds[1, 1], bounds[1, 2]],
+            [lo[0], lo[1], lo[2]], [hi[0], lo[1], lo[2]], [hi[0], hi[1], lo[2]], [lo[0], hi[1], lo[2]],
+            [lo[0], lo[1], hi[2]], [hi[0], lo[1], hi[2]], [hi[0], hi[1], hi[2]], [lo[0], hi[1], hi[2]],
         ]
     )
-    edges = [
-        (0, 1), (1, 2), (2, 3), (3, 0),
-        (4, 5), (5, 6), (6, 7), (7, 4),
-        (0, 4), (1, 5), (2, 6), (3, 7),
-    ]
+    edges = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4),
+             (0, 4), (1, 5), (2, 6), (3, 7)]
     ls = o3d.geometry.LineSet(
-        o3d.utility.Vector3dVector(corners),
-        o3d.utility.Vector2iVector(edges),
+        o3d.utility.Vector3dVector(c), o3d.utility.Vector2iVector(edges)
     )
     ls.colors = o3d.utility.Vector3dVector([list(color)] * len(edges))
+    return ls
+
+
+def _extruded_rect(
+    rect: Rectangle, color: tuple[float, float, float], height: float
+) -> list:
+    """The reserved rectangle extruded into a 3-D box (floor to `height`) as a wireframe.
+
+    Lets the viewer check directly whether the placed part pokes into the reserved
+    volume in 3-D, instead of comparing a flat floor rectangle against a raised part.
+    """
+    if rect is None or rect.area <= 0:
+        return []
+    x0, x1, y0, y1 = rect_to_world_bounds(rect, HEIGHTMAP_RES_MM, TRAY_X, TRAY_Y)
+    box = trimesh.creation.box(extents=[x1 - x0, y1 - y0, height])
+    box.apply_translation([(x0 + x1) / 2, (y0 + y1) / 2, height / 2])
+    return [_aabb_wireframe(box, color)]
+
+
+def _mesh_wireframe(
+    mesh: trimesh.Trimesh, color: tuple[float, float, float]
+) -> o3d.geometry.LineSet:
+    """Edge wireframe of the *actual* (possibly rotated) mesh.
+
+    Unlike an axis-aligned bounding box, this traces the true oriented geometry, so a
+    yawed gripper does not appear oversized or falsely overlapping nearby parts.
+    """
+    ls = o3d.geometry.LineSet.create_from_triangle_mesh(_to_o3d(mesh, color))
+    ls.colors = o3d.utility.Vector3dVector([list(color)] * len(ls.lines))
     return ls
 
 
@@ -108,6 +150,33 @@ def _accumulated_geometries(accumulated_parts: list[trimesh.Trimesh]) -> list:
 
 def _world_axes() -> o3d.geometry.TriangleMesh:
     return o3d.geometry.TriangleMesh.create_coordinate_frame(size=80.0, origin=[0, 0, 0])
+
+
+def _ler_overlay(
+    rect: Rectangle,
+    color: tuple[float, float, float] = _LER_COLOR,
+    slab_h: float = 2.0,
+) -> list:
+    """Geometries marking the largest empty rectangle on the tray floor.
+
+    A thin coloured slab fills the rectangle and a brighter outline traces its edge,
+    so the reserved free region reads clearly from a top-down view.
+    """
+    if rect is None or rect.area <= 0:
+        return []
+    x0, x1, y0, y1 = rect_to_world_bounds(rect, HEIGHTMAP_RES_MM, TRAY_X, TRAY_Y)
+    slab = trimesh.creation.box(extents=[x1 - x0, y1 - y0, slab_h])
+    slab.apply_translation([(x0 + x1) / 2.0, (y0 + y1) / 2.0, slab_h / 2.0])
+
+    z = slab_h + 0.5
+    corners = np.array([[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]])
+    edges = [(0, 1), (1, 2), (2, 3), (3, 0)]
+    outline = o3d.geometry.LineSet(
+        o3d.utility.Vector3dVector(corners),
+        o3d.utility.Vector2iVector(edges),
+    )
+    outline.colors = o3d.utility.Vector3dVector([list(color)] * len(edges))
+    return [_to_o3d(slab, color), outline]
 
 
 def show_initial_state(
@@ -132,44 +201,38 @@ def show_initial_state(
     o3d.visualization.draw_geometries(geos, window_name=title)
 
 
-def show_top_k(
+def show_candidate(
     tray_mesh: trimesh.Trimesh,
     accumulated_parts: list[trimesh.Trimesh],
-    combined_mesh: trimesh.Trimesh,
     part_only_mesh: trimesh.Trimesh,
-    candidates: list,
+    candidate,
     title: str,
 ):
-    """Render the K placement candidates with top-1 opaque and 2..K as bbox ghosts.
+    """Render a single placement candidate plus the empty rectangle it would reserve.
 
-    Ghost colour is keyed on score via the viridis ramp.
+    The placed part is opaque green with its floor-projected footprint outline (coplanar
+    with the reserved rectangle, so the two can be compared without perspective
+    parallax); the part's axis-aligned bounding box is drawn in yellow; the gripper is a
+    true oriented wireframe; the largest empty rectangle is shown both as a red floor
+    slab and extruded into a 3-D box for unambiguous interference checking.
     """
-    if not candidates:
-        return
+    pose = candidate.gripper_world_pose()
+    placed_part = _gripper_part_at(part_only_mesh, pose)
+    gripper = make_gripper_mesh()
+    gripper.apply_transform(pose)
+    rect_height = max(float(placed_part.bounds[1, 2]), 60.0)
 
     geos = [
         _tray_geometry(tray_mesh),
         *_accumulated_geometries(accumulated_parts),
+        *_ler_overlay(candidate.rect),
+        *_extruded_rect(candidate.rect, _LER_COLOR, rect_height),
+        *_footprint_outline(placed_part, _FOOTPRINT_COLOR),
+        _to_o3d(placed_part, _TOP1_PART_COLOR),
+        _aabb_wireframe(placed_part, _AABB_COLOR),
+        _mesh_wireframe(gripper, _TOP1_GRIPPER_COLOR),
         _world_axes(),
     ]
-
-    top1 = candidates[0]
-    pose1 = top1.gripper_world_pose()
-    top1_combined = _gripper_part_at(combined_mesh, pose1)
-    top1_part = _gripper_part_at(part_only_mesh, pose1)
-    geos.append(_to_o3d(top1_part, _TOP1_PART_COLOR))
-    geos.append(_to_o3d(top1_combined, _TOP1_GRIPPER_COLOR))
-
-    if len(candidates) > 1:
-        scores = np.array([c.score for c in candidates], dtype=np.float64)
-        s_min, s_max = float(scores.min()), float(scores.max())
-        for rank, cand in enumerate(candidates[1:], start=1):
-            t = 0.0 if s_max == s_min else (cand.score - s_min) / (s_max - s_min)
-            color = _viridis(t)
-            pose = cand.gripper_world_pose()
-            ghost_combined = _gripper_part_at(combined_mesh, pose)
-            geos.append(_bbox_lineset(ghost_combined, color))
-
     o3d.visualization.draw_geometries(geos, window_name=title)
 
 
@@ -177,10 +240,12 @@ def show_final_summary(
     tray_mesh: trimesh.Trimesh,
     accumulated_parts: list[trimesh.Trimesh],
     title: str = "Final accumulated tray",
+    rect: Rectangle | None = None,
 ):
     geos = [
         _tray_geometry(tray_mesh),
         *_accumulated_geometries(accumulated_parts),
+        *_ler_overlay(rect),
         _world_axes(),
     ]
     o3d.visualization.draw_geometries(geos, window_name=title)
